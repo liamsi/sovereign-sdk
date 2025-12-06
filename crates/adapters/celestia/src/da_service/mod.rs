@@ -178,6 +178,110 @@ impl CelestiaService {
             da_transaction_id: tx_hash,
         })
     }
+
+    /// Submit multiple blobs in a single transaction for higher throughput.
+    /// Returns receipts for all blobs on success.
+    #[instrument(skip(self, blobs, namespace))]
+    async fn submit_blobs_to_namespace(
+        &self,
+        blobs: &[&[u8]],
+        namespace: Namespace,
+    ) -> anyhow::Result<Vec<SubmitBlobReceipt<TmHash>>> {
+        let start = std::time::Instant::now();
+        let total_bytes: usize = blobs.iter().map(|b| b.len()).sum();
+        let blob_count = blobs.len();
+        let ns = self.rollup_namespace(&namespace);
+
+        tracing::debug!(blob_count, total_bytes, namespace = ?ns, "Sending batch to Celestia");
+
+        let Some(signer) = &self.signer_address else {
+            anyhow::bail!("Signer must be set for submitting blobs");
+        };
+
+        // Create all JsonBlobs
+        let json_blobs: Vec<JsonBlob> = blobs
+            .iter()
+            .map(|data| {
+                JsonBlob::new(namespace, data.to_vec(), Some(signer.0), APP_VERSION)
+                    .expect("Bug in CelestiaAdapter")
+            })
+            .collect();
+
+        let blob_hashes: Vec<HexHash> = json_blobs
+            .iter()
+            .map(|b| HexHash::new(*b.commitment.hash()))
+            .collect();
+
+        tracing::debug!(
+            namespace = ?ns,
+            blob_count,
+            total_bytes,
+            "Submitting blob batch"
+        );
+
+        let start_lock = std::time::Instant::now();
+        let submit_client = self.submit_client.lock().await;
+        let lock_acquisition = start_lock.elapsed();
+
+        let start_submit = std::time::Instant::now();
+        let method_name = format!("submit_{ns}_blob_batch");
+
+        // Submit all blobs in one transaction (no timeout - wait until success)
+        let tx_response = run_maybe_retryable_async_fn_with_retries(
+            self.backoff_policy,
+            || async {
+                let tx_config = self.get_tx_config();
+                let start = std::time::Instant::now();
+                let result = submit_client
+                    .state()
+                    .submit_pay_for_blob(&json_blobs, tx_config)
+                    .await;
+                let is_success = result.is_ok();
+                let measurement = SubmitPayForBlob::new(ns, start.elapsed(), is_success);
+                sov_metrics::track_metrics(|tracker| tracker.submit(measurement));
+                result.map_err(|e| MaybeRetryable::<anyhow::Error>::Transient(e.into()))
+            },
+            &method_name,
+        )
+        .await?;
+        drop(submit_client);
+
+        let submit_time = start_submit.elapsed();
+        let total_time = start.elapsed();
+        let tx_hash = TmHash(tx_response.hash);
+
+        tracing::info!(
+            da_height = tx_response.height.value(),
+            tx_hash = %tx_hash,
+            blob_count,
+            total_bytes,
+            namespace = ?ns,
+            ?lock_acquisition,
+            ?submit_time,
+            ?total_time,
+            "Blob batch submitted to Celestia"
+        );
+
+        // Return receipts for all blobs
+        Ok(blob_hashes
+            .into_iter()
+            .map(|blob_hash| SubmitBlobReceipt {
+                blob_hash,
+                da_transaction_id: tx_hash.clone(),
+            })
+            .collect())
+    }
+
+    /// Send multiple blobs in a single transaction.
+    /// This is more efficient than multiple send_transaction calls.
+    pub async fn send_batch_transaction(
+        &self,
+        blobs: &[&[u8]],
+    ) -> anyhow::Result<Vec<SubmitBlobReceipt<TmHash>>> {
+        self.submit_blobs_to_namespace(blobs, self.rollup_batch_namespace)
+            .await
+            .context("Batch submit")
+    }
 }
 
 impl CelestiaService {
